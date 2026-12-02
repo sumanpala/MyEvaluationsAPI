@@ -695,10 +695,10 @@ namespace SystemComments.Utilities
                         {
                             prompt = prompt.Replace("[ExpectedSourceDomains]", dtPrompt.Rows[0]["ExpectedDomainNames"].ToString());                           
                         }
-                        if (dtPrompt.Columns.Contains("SummaryInsightText"))
-                        {
-                            prompt = prompt.Replace("[DomainExecutiveSummary]", dtPrompt.Rows[0]["SummaryInsightText"].ToString());
-                        }
+                        //if (dtPrompt.Columns.Contains("SummaryInsightText"))
+                        //{
+                        //    prompt = prompt.Replace("[DomainExecutiveSummary]", dtPrompt.Rows[0]["SummaryInsightText"].ToString());
+                        //}
                     }
 
                 }

@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata.Internal;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -63,6 +64,11 @@ namespace SystemComments.Controllers
         private readonly ChatClient chatAzureClient;
         private static readonly HashSet<long> departmentsWith5Model =
         new HashSet<long> { 1677, 58 };
+
+        private static readonly HttpClient apeHttpClient = new HttpClient
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
         public AIResponseController(APIDataBaseContext context,IJwtAuth jwtAuth, IConfiguration config, ILogger<AIResponseController> logger)
         {
             _context = context;
@@ -305,6 +311,38 @@ namespace SystemComments.Controllers
                 aiSavedResponse.Add(aiErrorResponse);
             }
             return aiSavedResponse;
+        }
+
+        [HttpPost("GetAPEDIOGMECSummary")]
+        [Authorize]
+        public async Task<ActionResult<IEnumerable<MyInsightsDIOGMECResponse>>> GetAPEDIOGMECSummary([FromBody] DIOGMERequest input)
+        {
+            List<MyInsightsDIOGMECResponse> aiResponse = new List<MyInsightsDIOGMECResponse>();
+            MyInsightsDIOGMECResponse apeResponse = new MyInsightsDIOGMECResponse();
+            try
+            {
+                string prompt = string.Empty;
+                string response = string.Empty;
+                prompt = await BackEndService.GetDIOGMECPromptResponse(input, _context, _config);
+                APESolAIResult apeResult = await GetAPESolAIResponse(prompt, input.SummaryType);
+                response = apeResult.Response;
+                apeResponse.ResultJSON = response;
+                apeResponse.Prompt = prompt;
+                apeResponse.InputTokens = apeResult.TokenUsage.InputTokens;
+                apeResponse.EstimatedCostUsd = apeResult.TokenUsage.EstimatedCostUsd;
+                apeResponse.DurationSeconds = apeResult.TokenUsage.DurationSeconds;
+                aiResponse.Add(apeResponse);
+
+            }
+            catch (Exception ex)
+            {                
+                apeResponse.Prompt = "";
+                apeResponse.ResultJSON = "";
+                apeResponse.ErrorMessage = $"{{\"error\":\"{ex.Message}\"}}";
+                aiResponse.Add(apeResponse);
+            }
+            await BackEndService.InsertDIOGMECSummaryInsights(input, aiResponse[0], _context);
+            return aiResponse;
         }
 
         [HttpPost("GetAPEInsights")]
@@ -978,7 +1016,7 @@ namespace SystemComments.Controllers
                     }
                     aiResponseWatch.Stop();
                     timeHistory.AIResponseSeconds = aiResponseWatch.Elapsed.TotalSeconds;
-                    string extractJSON = SageExtractData(aiComments);
+                    string extractJSON = SageExtractData(aiComments, isSageFocus);
                     JToken parsedJson = JToken.Parse(extractJSON);
                     minifiedJson = JsonConvert.SerializeObject(parsedJson, Formatting.None);
                     if (isSageFocus == 1)
@@ -1000,7 +1038,7 @@ namespace SystemComments.Controllers
                     bool isNewFollowup = false;
                     if (input.SageRequest.Length > 0 && minifiedJson.Length > 0)
                     {
-                        minifiedJson = SageExtraction.MergeJson(input.SageRequest, minifiedJson, ref isNewFollowup);
+                        minifiedJson = SageExtraction.MergeJson(input.SageRequest, minifiedJson, ref isNewFollowup, isSageFocus);
                         extractJSON = minifiedJson;
                     }
                     minifiedJson = UpdateRequestJSON(minifiedJson, input.SageRequest);                    
@@ -1035,7 +1073,7 @@ namespace SystemComments.Controllers
                             extractJSON = SageExtraction.MergeJson(input.SageRequest, minifiedJson, ref isNewFollowup);
                         }
                     }
-                    else if (lastSection > sectionCount && lastSection <= totalSections && !isNewFollowup)
+                    else if (lastSection > sectionCount && lastSection <= totalSections && !isNewFollowup && isSageFocus != 1)
                     {
                         string updatedPrompt = $"{comments} \n{sageQuestions} \n Section {lastSection} of {totalSections} is missed, please include. {allSectionsPrompt}\n include <section> tag between the tag <sections></sections>";
                         if (isEnable5Model == 1)
@@ -1061,7 +1099,7 @@ namespace SystemComments.Controllers
                     }
 
                     sectionCount = GetSectionsCount(extractJSON);
-                    if (lastSection > sectionCount && lastSection <= totalSections && defaultJSON.Length > 0 && !isNewFollowup)
+                    if (lastSection > sectionCount && lastSection <= totalSections && defaultJSON.Length > 0 && !isNewFollowup && isSageFocus != 1)
                     {
                         if (isEnable5Model == 1)
                         {
@@ -1113,9 +1151,9 @@ namespace SystemComments.Controllers
             return SageExtraction.GetSectionsCount(extractJSON);
         }
 
-        private string SageExtractData(string aiComments)
+        private string SageExtractData(string aiComments, Int16 isSageFocus = 0)
         {
-            return SageExtraction.ExtractData(aiComments);
+            return SageExtraction.ExtractData(aiComments, isSageFocus);
         }
         //SageExtraction.UpdateJSONQuestionIDs(dtEvaluationQuestions, minifiedJson)
         private string UpdateJSONQuestionIDs(DataTable dtEvaluationQuestions, string minifiedJson)
@@ -1240,7 +1278,456 @@ namespace SystemComments.Controllers
             }
 
         }
+
+        private async Task<APESolAIResult> GetAPESolAIResponse(
+     string prompt,
+     short promptType = 1)
+        {
+            const string systemPrompt =
+                "You are a JSON generator. Always output ONLY valid JSON. " +
+                "The JSON must include ALL PITs present in the user's input. " +
+                "Do not stop early. Do not skip any PIT. Do not summarize.";
+
+            string model = _config["AppSettings:APEModel"] ?? "gpt-6.1-sol";
+
+            long warningThreshold = PromptService.GetConfigurationInt64(
+                "AppSettings:APEInputTokenWarningThreshold",
+                272000, _config["APEInputTokenWarningThreshold"]);
+
+            long hardLimit = PromptService.GetConfigurationInt64(
+                "AppSettings:APEInputTokenHardLimit",
+                1040000, _config["APEInputTokenHardLimit"]);
+
+            int outputTokenLimit = (int)PromptService.GetConfigurationInt64(
+                "AppSettings:APEOutputTokenLimit",
+                30000, _config["APEOutputTokenLimit"]);
+
+            string reasoningEffort =
+     _config["AppSettings:APEReasoningEffort"] ?? "medium";
+
+            string apiKey = _config["AppSettings:MyInsightsAPEToken"];
+
+            Stopwatch stopwatch = Stopwatch.StartNew();
+
+            APETokenUsage usage = new APETokenUsage
+            {
+                Model = model,
+                EstimatedInputTokens = 0,
+                Status = "Started",
+                PromptType = promptType
+            };
+
+            try
+            {
+                if (string.IsNullOrWhiteSpace(prompt))
+                {
+                    throw new ArgumentException(
+                        "The APE prompt cannot be empty.",
+                        nameof(prompt));
+                }
+
+                if (string.IsNullOrWhiteSpace(apiKey))
+                {
+                    throw new InvalidOperationException(
+                        "The OpenAI API key is not configured.");
+                }
+
+                /*
+                 * STEP 1:
+                 * Count the complete input before generation.
+                 *
+                 * The prompt must already contain:
+                 * - All relevant program summaries
+                 * - Program identifiers
+                 * - Source-domain names
+                 * - Availability information
+                 * - Complete instructions
+                 * - Required output schema
+                 */
+
+                long actualInputTokens =
+                    await PromptService.CountOpenAIInputTokensAsync(
+                        model,
+                        systemPrompt,
+                        prompt,
+                        apiKey, client);
+
+                usage.EstimatedInputTokens = actualInputTokens;
+                usage.InputTokens = actualInputTokens;
+
+                _logger.LogInformation(
+                    "APE input token count completed. " +
+                    "Model: {Model}; PromptType: {PromptType}; " +
+                    "InputTokens: {InputTokens}",
+                    model,
+                    promptType,
+                    actualInputTokens);
+
+                /*
+                 * STEP 2:
+                 * Cost warning.
+                 *
+                 * Do not truncate or remove program records.
+                 */
+
+                if (actualInputTokens >= warningThreshold)
+                {
+                    _logger.LogWarning(
+                        "APE request crossed the configured input-token " +
+                        "warning threshold. Model: {Model}; " +
+                        "InputTokens: {InputTokens}; Threshold: {Threshold}",
+                        model,
+                        actualInputTokens,
+                        warningThreshold);
+                }
+
+                /*
+                 * STEP 3:
+                 * Context validation.
+                 *
+                 * Reserve room for the requested output.
+                 * The input and output allowance must fit within
+                 * the model context window.
+                 */
+
+                const long modelContextWindow = 1050000;
+
+                if (actualInputTokens + outputTokenLimit > modelContextWindow)
+                {
+                    usage.Status = "Rejected";
+
+                    usage.ErrorMessage =
+                        $"Input tokens ({actualInputTokens:N0}) plus the " +
+                        $"configured output allowance ({outputTokenLimit:N0}) " +
+                        $"exceed the model context window " +
+                        $"({modelContextWindow:N0}).";
+
+                    throw new InvalidOperationException(
+                        usage.ErrorMessage);
+                }
+
+                /*
+                 * STEP 4:
+                 * Configured processing limit.
+                 *
+                 * This is a configurable operational limit, not
+                 * the model's maximum context window.
+                 */
+
+                if (actualInputTokens > hardLimit)
+                {
+                    usage.Status = "Rejected";
+
+                    usage.ErrorMessage =
+                        $"Input tokens ({actualInputTokens:N0}) exceed " +
+                        $"the configured processing limit ({hardLimit:N0}).";
+
+                    _logger.LogError(
+                        "APE request rejected before generation. " +
+                        "InputTokens: {InputTokens}; HardLimit: {HardLimit}",
+                        actualInputTokens,
+                        hardLimit);
+
+                    throw new InvalidOperationException(
+                        usage.ErrorMessage);
+                }
+
+                /*
+                 * STEP 5:
+                 * Submit the complete request.
+                 *
+                 * No program records are excluded or truncated.
+                 */
+
+                var requestBody = new
+                {
+                    model,
+
+                    instructions = systemPrompt,
+
+                    input = prompt,
+
+                    max_output_tokens = outputTokenLimit,
+
+                    reasoning = new
+                    {
+                        effort = reasoningEffort
+                    },
+
+                    text = new
+                    {
+                        format = new
+                        {
+                            type = "json_object"
+                        }
+                    }
+                };
+
+                using HttpRequestMessage request =
+                    new HttpRequestMessage(
+                        HttpMethod.Post,
+                        "https://api.openai.com/v1/responses");
+
+                request.Headers.Authorization =
+                    new AuthenticationHeaderValue(
+                        "Bearer",
+                        apiKey);
+
+                request.Content = new StringContent(
+                    JsonConvert.SerializeObject(requestBody),
+                    Encoding.UTF8,
+                    "application/json");
+
+                using var timeoutCts =
+                new CancellationTokenSource(TimeSpan.FromMinutes(20));
+
+                using HttpResponseMessage response =
+                await apeHttpClient.SendAsync(
+                    request,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    timeoutCts.Token);
+
+                string responseBody =
+                await response.Content.ReadAsStringAsync(
+                    timeoutCts.Token);
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    usage.Status = "Failed";
+
+                    usage.ErrorMessage =
+                        $"OpenAI request failed with status code " +
+                        $"{(int)response.StatusCode}: {responseBody}";
+
+                    _logger.LogError(
+                        "APE {Model} request failed. " +
+                        "StatusCode: {StatusCode}; Response: {Response}",
+                        model,
+                        response.StatusCode,
+                        responseBody);
+
+                    response.EnsureSuccessStatusCode();
+                }
+
+                JObject json = JObject.Parse(responseBody);
+
+                /*
+                * STEP 6:
+                * Read response status and usage.
+                */
+
+                string responseStatus = json["status"]?.ToString();
+
+                // Capture usage even when the response is incomplete.
+                usage.InputTokens =
+                    PromptService.ReadTokenValue(json, "usage.input_tokens");
+
+                usage.OutputTokens =
+                    PromptService.ReadTokenValue(json, "usage.output_tokens");
+
+                usage.TotalTokens =
+                    PromptService.ReadTokenValue(json, "usage.total_tokens");
+
+                usage.ReasoningTokens =
+                    PromptService.ReadTokenValue(
+                        json,
+                        "usage.output_tokens_details.reasoning_tokens");
+
+                if (!string.Equals(
+                        responseStatus,
+                        "completed",
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    string incompleteReason =
+                        json["incomplete_details"]?["reason"]?.ToString();
+
+                    usage.Status = "Failed";
+
+                    usage.ErrorMessage =
+                        $"OpenAI response was not completed. " +
+                        $"Status: {responseStatus ?? "Unknown"}; " +
+                        $"Reason: {incompleteReason ?? "Not provided"}; " +
+                        $"OutputTokens: {usage.OutputTokens}; " +
+                        $"ReasoningTokens: {usage.ReasoningTokens}; " +
+                        $"ConfiguredMaxOutputTokens: {outputTokenLimit}.";
+
+                    _logger.LogError(
+                        "APE {Model} response incomplete. " +
+                        "Status: {Status}; Reason: {Reason}; " +
+                        "InputTokens: {InputTokens}; OutputTokens: {OutputTokens}; " +
+                        "ReasoningTokens: {ReasoningTokens}; MaxOutputTokens: {MaxOutputTokens}",
+                        model,
+                        responseStatus,
+                        incompleteReason,
+                        usage.InputTokens,
+                        usage.OutputTokens,
+                        usage.ReasoningTokens,
+                        outputTokenLimit);
+
+                    throw new InvalidOperationException(usage.ErrorMessage);
+                }
+
+                /*
+                 * STEP 7:
+                 * Extract output text from the Responses API.
+                 */
+
+                string result = PromptService.ExtractResponsesOutputText(json);
+
+                if (string.IsNullOrWhiteSpace(result))
+                {
+                    usage.Status = "Failed";
+                    usage.ErrorMessage =
+                        "The model returned an empty response.";
+
+                    throw new InvalidOperationException(
+                        usage.ErrorMessage);
+                }
+
+                /*
+                 * STEP 8:
+                 * Validate JSON before accepting it.
+                 *
+                 * This verifies syntactic JSON validity.
+                 * Add your domain-specific schema validation here.
+                 */
+
+                JObject outputJson;
+
+                try
+                {
+                    outputJson = JObject.Parse(result);
+                }
+                catch (Newtonsoft.Json.JsonException ex)
+                {
+                    usage.Status = "Failed";
+
+                    usage.ErrorMessage =
+                        "The model returned invalid JSON: " + ex.Message;
+
+                    throw new InvalidOperationException(
+                        usage.ErrorMessage,
+                        ex);
+                }
+
+                if (promptType == 1 || promptType == 2)
+                {
+                    PromptService.ValidateAPEOutputJson(outputJson);
+                }
+
+                /*
+                 * STEP 9:
+                 * Capture actual usage.
+                 */
+
+                usage.InputTokens =
+                    PromptService.ReadTokenValue(json, "usage.input_tokens");
+
+                usage.OutputTokens =
+                    PromptService.ReadTokenValue(json, "usage.output_tokens");
+
+                usage.TotalTokens =
+                    PromptService.ReadTokenValue(json, "usage.total_tokens");
+
+                usage.ReasoningTokens =
+                    PromptService.ReadTokenValue(
+                        json,
+                        "usage.output_tokens_details.reasoning_tokens");
+
+                usage.Status = "Completed";
+
+                /*
+                 * STEP 10:
+                 * Estimate request cost using actual token usage.
+                 *
+                 * This is an estimate. For actual billing,
+                 * reconcile with the OpenAI usage dashboard.
+                 */
+
+                usage.EstimatedCostUsd =
+                    PromptService.CalculateEstimatedCostUsd(
+                        usage.InputTokens,
+                        usage.OutputTokens,
+                        actualInputTokens,
+                        _config);
+
+                _logger.LogInformation(
+                    "APE {Model} processing completed. " +
+                    "InputTokens: {InputTokens}; " +
+                    "OutputTokens: {OutputTokens}; " +
+                    "ReasoningTokens: {ReasoningTokens}; " +
+                    "TotalTokens: {TotalTokens}; " +
+                    "EstimatedCostUsd: {EstimatedCostUsd}",
+                    usage.Model,
+                    usage.InputTokens,
+                    usage.OutputTokens,
+                    usage.ReasoningTokens,
+                    usage.TotalTokens,
+                    usage.EstimatedCostUsd);
+
+                usage.Status = "Completed";
+
+                return new APESolAIResult
+                {
+                    Response = outputJson.ToString(Formatting.None),
+                    TokenUsage = usage
+                };
+
+                
+            }
+            catch (Exception ex)
+            {
+                if (usage.Status != "Rejected")
+                {
+                    usage.Status = "Failed";
+                }
+
+                usage.ErrorMessage = ex.Message;
+
+                _logger.LogError(
+                    ex,
+                    "APE {Model} request failed. " +
+                    "EstimatedInputTokens: {EstimatedInputTokens}",
+                    model,
+                    usage.EstimatedInputTokens);
+
+                throw;
+            }
+            finally
+            {
+                stopwatch.Stop();
+
+                usage.DurationSeconds =
+                    stopwatch.Elapsed.TotalSeconds;
+
+                _logger.LogInformation(
+                    "APE {Model} processing finished with status {Status}. " +
+                    "EstimatedInputTokens: {EstimatedInputTokens}; " +
+                    "InputTokens: {InputTokens}; " +
+                    "OutputTokens: {OutputTokens}; " +
+                    "ReasoningTokens: {ReasoningTokens}; " +
+                    "TotalTokens: {TotalTokens}; " +
+                    "DurationSeconds: {DurationSeconds}",
+                    usage.Model,
+                    usage.Status,
+                    usage.EstimatedInputTokens,
+                    usage.InputTokens,
+                    usage.OutputTokens,
+                    usage.ReasoningTokens,
+                    usage.TotalTokens,
+                    usage.DurationSeconds);
+
+                /*
+                 * Persist usage here, preferably in a database.
+                 *
+                 * Do not rely only on application logs for
+                 * Hope Medical validation and cost reporting.
+                 */
+            }
+        }
+
         
+
 
         private async Task<string> GetAPEAIResponse(string prompt, Int16 promptType = 1)
         {
